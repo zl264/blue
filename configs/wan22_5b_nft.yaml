@@ -1,0 +1,163 @@
+# ============================================================================
+# Video-RL: Wan2.2-TI2V-5B + 8 步 TDM 蒸馏 LoRA 的 RL 后训练
+# 4× A100 80GB 默认配置
+# ============================================================================
+# 带 [必填] 的项必须改成你的实际路径；带 [核对] 的项请先跑 scripts/check_setup.py 确认。
+
+seed: 42
+
+output:
+  dir: outputs/wan22_5b_nft          # [必填] 输出目录
+
+# ---------------------------------------------------------------------------
+# 模型
+# ---------------------------------------------------------------------------
+model:
+  base_model: /path/to/Wan2.2-TI2V-5B-Diffusers     # [必填] 底模目录
+  dtype: bfloat16                 # A100 支持 bf16；不要用 fp16（会溢出）
+  vae_dtype: float32              # VAE 用 fp32 解码，4 卡上显存足够
+  vae_tiling: true
+
+  scene_lora: /path/to/scene_lora        # [必填] 人物/场景 LoRA（safetensors 目录或文件）
+  scene_lora_scale: 1.0
+  tdm_lora: /path/to/tdm_8step_lora      # [必填] TDM 少步蒸馏 LoRA
+  tdm_lora_scale: 1.0
+  # 这两个 LoRA 会**融合进底模**并永久固定 —— 它们就是 RL 的 KL 参考点。
+
+# ---------------------------------------------------------------------------
+# RL LoRA（只训这个）
+# ---------------------------------------------------------------------------
+lora:
+  rank: 32
+  alpha: 64
+  dropout: 0.0
+  # [核对] 用 check_setup.py 打印的 Linear 名来确认这个正则能匹配到你想训的层。
+  # 默认只挂 attention 的 q/k/v/o，注意力是几何一致性的主要载体，且省显存。
+  target_regex: ".*(attn1|attn2|to_q|to_k|to_v|to_out\\.0)$"
+
+# ---------------------------------------------------------------------------
+# 采样（8 步）
+# ---------------------------------------------------------------------------
+sampling:
+  num_inference_steps: 8
+  guidance_scale: 1.0             # 蒸馏模型通常 cfg=1；如果你蒸馏时带了 cfg 就改这里
+  negative_prompt: "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，离合的肢体，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+  max_sequence_length: 512
+
+  # [核对] 关键项。二选一：
+  # (a) 填 explicit_timesteps —— 从你 TDM 蒸馏脚本/训练日志里抄出那 8 个确切 timestep，最稳。
+  #     例: explicit_timesteps: [1000.0, 937.5, 875.0, 812.5, 750.0, 687.5, 625.0, 562.5]
+  # (b) 填 flow_shift —— 让 scheduler 按 shift 重算。填 auto 则沿用底模 scheduler 自带的值。
+  explicit_timesteps: null
+  flow_shift: auto
+
+# ---------------------------------------------------------------------------
+# 数据
+# ---------------------------------------------------------------------------
+data:
+  # [必填] jsonl，一行一条：{"image": "images/0001.jpg", "prompt": "..."}
+  # image 是首帧图，路径相对 jsonl 所在目录；省略 image 则该条按 T2V 处理。
+  # 用 scripts/prepare_i2v_data.py 从训练视频抽首帧生成。
+  train_samples: data/train.jsonl
+  val_samples: data/val.jsonl
+  embedding_cache: data/prompt_embeds     # precompute_inputs.py 生成
+  condition_cache: data/cond_latents      # precompute_inputs.py 生成
+
+  height: 480
+  width: 832
+  num_frames: 49                # 2 秒@24fps；显存不够就降到 33
+  fps: 24
+
+# ---------------------------------------------------------------------------
+# RL（DiffusionNFT）
+# ---------------------------------------------------------------------------
+rl:
+  samples_per_step: 1           # 每卡每步几个样本（首帧图+prompt）
+  group_size: 4                 # 每个样本采几个视频（组内比较出优势）
+  # 每步采样量 = world_size × samples_per_step × group_size = 4×1×4 = 16 个视频
+  # I2V 时首帧固定，组内方差只来自噪声 —— group_size 太小 advantage 估计不稳
+
+  beta: 0.1                      # NFT 的正/负外推系数，越大越激进
+  kl_beta: 1.0e-4                # 对 reference（=融合后的模型）的 KL 约束
+  adv_clip_max: 5.0
+  adv_mode: std                  # std | mean_only | none
+  adv_std_floor: 1.0e-3          # 组内奖励几乎无差异时不放大噪声
+
+  # [核对] 训练只用推理时的那 8 个 timestep。留空 = 全部用（8 步时就是全部）。
+  # 如果发现只有部分步有效，可以收窄，例如 [0, 2, 4, 6]。
+  timestep_indices: null
+
+  old_sync_every: 1              # 每几步把 student 同步到 old
+
+  keep_samples: true             # 存采样视频，肉眼确认没有跑偏
+  keep_every: 10
+
+# ---------------------------------------------------------------------------
+# 奖励（全部归一化到 [0,1]，越高越好）
+# ---------------------------------------------------------------------------
+# 针对「人物场景静止、只有相机运动」专门设计：
+#   geometry      —— 对极/单应一致性 = 补全合理性（主项）
+#   cycle         —— 光流前后向循环一致性 = 时序稳定
+#   sharpness     —— 拉普拉斯方差 = 清晰度
+#   motion_guard  —— 相机运动存在性（防「不动就不崩」的刷分陷阱），只做下限不做上限
+#
+# 不要加 dynamic_degree / VideoReward-MQ 这类「奖励运动量」的指标。
+rewards:
+  geometry:
+    weight: 1.0
+    params:
+      long_side: 512
+      pair_gap: 4
+      num_pairs: 6
+      min_matches: 40
+      skip_first: 1          # I2V 跳过首帧：它是给定条件，不参与一致性评估
+      # [标定] 几何误差截断(像素)。默认 4.0 适用于「基本刚体」的画面；
+      # 若你的数据里有合理的非刚性运动（头发、衣服飘动），用 calibrate_reward.py
+      # 看 F/H 误差分布后适当放宽。
+      clip_px: 4.0
+  cycle:
+    weight: 0.3
+    params:
+      long_side: 384
+      pair_gap: 2
+      num_pairs: 6
+      skip_first: 1
+      # 合成数据实测：正确视频循环误差 ~0.06px，崩坏 ~0.6-0.9px。
+      # clip_px=3.0 会把两者压到只差 0.19 分；2.0 区分度更好。
+      clip_px: 2.0
+  sharpness:
+    weight: 0.3
+    params:
+      # [必标定] 跑 scripts/calibrate_reward.py 得到。注意是 **0-255 灰度尺度**：
+      # 同一段视频在 [0,1] 浮点尺度上方差只有 0.027，在 0-255 上是 1764。
+      ref_var: 1700.0
+      width: 1.5
+      num_frames: 8
+      skip_first: 1
+  motion_guard:
+    # 权重不要低于 0.5。合成数据实测：几何/循环奖励在静止画面上并不掉分（甚至略高），
+    # 权重 0.2 时「完全静止」只比「正常相机运动」低 11.6%，模型很容易滑向静止；
+    # 0.5 时是 25.2%。这个安全边际完全来自守卫。
+    weight: 0.5
+    params:
+      # [必标定] 跑 scripts/calibrate_reward.py 得到（训练数据的中位光流幅度，像素/帧）
+      target_px: 6.0
+
+# ---------------------------------------------------------------------------
+# 训练
+# ---------------------------------------------------------------------------
+train:
+  lr: 1.0e-5                     # LoRA + 少步模型，别超过 2e-5
+  weight_decay: 1.0e-4
+  max_grad_norm: 1.0
+  max_steps: 300
+  warmup_steps: 10
+  gradient_checkpointing: true
+
+  use_ema: true
+  ema_decay: 0.99
+  val_use_ema: true
+
+  val_every: 25
+  val_num: 4
+  save_every: 50

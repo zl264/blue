@@ -1,0 +1,22 @@
+# 核心依赖（版本为最低建议值；4×A100 / CUDA 12.x）
+torch>=2.5.0
+diffusers>=0.32.0
+transformers>=4.44.0
+peft>=0.13.0
+accelerate>=1.0.0
+safetensors>=0.4.5
+
+# 奖励计算
+opencv-python>=4.8.0
+numpy>=1.24.0
+
+# 采样视频存档
+imageio>=2.34.0
+imageio-ffmpeg>=0.5.1
+
+# 配置
+PyYAML>=6.0
+
+# 可选
+wandb>=0.17.0          # 训练曲线
+pytest>=8.0            # 跑 tests/

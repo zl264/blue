@@ -1,0 +1,12 @@
+# 放在仓库根目录即可，pip install -r requirements.txt 不会打包这些大文件
+outputs/
+data/prompt_embeds/
+*.pt
+*.safetensors
+*.mp4
+*.ckpt
+__pycache__/
+*.pyc
+.pytest_cache/
+wandb/
+logs/
